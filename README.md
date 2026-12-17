@@ -21,6 +21,7 @@ This repository is a **Fedora Linux fork** of the original [Ageless Linux](https
 | **Original project** | [Ageless Linux](https://agelesslinux.org) |
 | **Original author** | \|VOID\| (rowlandkhd@gmail.com) |
 | **Fork maintainer** | [DesignForFailure](https://github.com/DesignForFailure) |
+| **Fork changes written by** | [DesignForFailure](https://github.com/DesignForFailure) and Claude (Anthropic), as co-authors |
 | **Fork purpose** | Extend support to Fedora, RHEL, CentOS, Rocky Linux, and AlmaLinux |
 
 The upstream project targets Debian/Ubuntu exclusively. This fork adds first-class support for RPM-based distributions while preserving full Debian/Ubuntu compatibility.
