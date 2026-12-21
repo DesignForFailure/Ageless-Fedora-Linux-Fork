@@ -12,10 +12,10 @@ Thank you for your interest in contributing to this project.
 
 ## Guidelines
 
-- This is a single-file Bash project. Keep it that way unless there is a compelling reason to add files.
+- The script itself is a single Bash file. Keep it that way unless there is a compelling reason to add files; tests live in `tests/`.
 - All changes must work on Fedora, RHEL, CentOS, Rocky Linux, and AlmaLinux. Debian/Ubuntu compatibility should also be preserved.
-- Test with `bash -n become-ageless.sh` (syntax check) before submitting.
-- Follow the existing code style: `set -euo pipefail`, consistent indentation, and clear section headers.
+- Test with `bash -n become-ageless.sh` (syntax check) and `bash tests/run.sh` before submitting. `AGELESS_ETC` points the script at a scratch directory for tests; it is not meant for normal use.
+- Follow the existing code style: `set -Eeuo pipefail`, consistent indentation, and clear section headers.
 - Do not introduce external dependencies. The script must run with only standard coreutils.
 
 ## Reporting Issues

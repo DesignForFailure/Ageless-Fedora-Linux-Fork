@@ -19,7 +19,7 @@ This repository is a **Fedora Linux fork** of the original [Ageless Linux](https
 | | |
 |---|---|
 | **Original project** | [Ageless Linux](https://agelesslinux.org) |
-| **Original author** | \|VOID\| (rowlandkhd@gmail.com) |
+| **Original author** | \|VOID\| (see [agelesslinux.org](https://agelesslinux.org)) |
 | **Fork maintainer** | [DesignForFailure](https://github.com/DesignForFailure) |
 | **Fork changes written by** | [DesignForFailure](https://github.com/DesignForFailure) and Claude (Anthropic), as co-authors |
 | **Fork purpose** | Extend support to Fedora, RHEL, CentOS, Rocky Linux, and AlmaLinux |
@@ -36,23 +36,27 @@ Ageless Linux then proceeds to provide **none** of the age verification infrastr
 
 ## Supported Distributions
 
+The script recognises the families below by the `ID=` and `ID_LIKE=` fields of `/etc/os-release`. Only the first row has been run end to end (in a Fedora container); the others are expected to work but have **not been tested**.
+
 | Distribution | Family | Status |
 |---|---|---|
-| **Fedora** (all versions) | `fedora` | Fully supported |
-| **RHEL** / CentOS Stream | `rhel` | Fully supported |
-| **Rocky Linux** | `rhel` | Fully supported |
-| **AlmaLinux** | `rhel` | Fully supported |
-| **Oracle Linux** | `rhel` | Fully supported |
-| **Debian** | `debian` | Fully supported |
-| **Ubuntu** | `debian` | Fully supported |
-| Other Linux | — | Supported with warning |
+| **Fedora** (container run on Fedora 45) | `fedora` | Tested in a container |
+| **RHEL** / CentOS Stream | `rhel` | Recognised, untested |
+| **Rocky Linux** | `rhel` | Recognised, untested |
+| **AlmaLinux** | `rhel` | Recognised, untested |
+| **Oracle Linux** | `rhel` | Recognised, untested |
+| **Debian** | `debian` | Recognised, untested |
+| **Ubuntu** | `debian` | Recognised, untested |
+| Other Linux | — | Proceeds only after a warning and confirmation |
+| Image-based (rpm-ostree, bootc) | — | Refused unless `--force` is given |
 
 ## Dependencies
 
 **None.** This script requires only:
 
 - **Bash** (version 4.0+, for `${var,,}` lowercase expansion)
-- Standard coreutils: `grep`, `cut`, `cp`, `mkdir`, `chmod`, `cat`, `mktemp`, `mv`, `head`
+- **GNU coreutils** (`chmod --reference`, `readlink`, `mktemp`, `cp`, `mv`, `ln`, `date`, `rm`, `rmdir`, `mkdir`, `cat`, `head`, `cut`) and `grep`; BusyBox or BSD variants are not supported
+- A readable `/etc/os-release`
 - Root access (`sudo`)
 - An interactive terminal (the script requires informed consent via interactive prompts)
 
@@ -81,6 +85,9 @@ Flagrant mode removes the fig leaf entirely. **No API is installed.** No interfa
 ```bash
 sudo ./become-ageless.sh --help      # Show usage information
 sudo ./become-ageless.sh --version   # Show version
+sudo ./become-ageless.sh --dry-run   # List what would change, change nothing
+sudo ./become-ageless.sh --revert    # Restore the original identity (see Reverting)
+sudo ./become-ageless.sh --force     # Convert an image-based (ostree/bootc) system anyway
 ```
 
 Unknown arguments are rejected with an error to prevent accidental misconfiguration (e.g., a `--flgrant` typo silently running in standard mode).
@@ -95,21 +102,13 @@ Unknown arguments are rejected with an error to prevent accidental misconfigurat
 
 ## Reverting
 
-To restore your original operating system identity:
-
 ```bash
-sudo cp /etc/os-release.pre-ageless /etc/os-release
+sudo ./become-ageless.sh --revert
 ```
 
-On Fedora/RHEL systems, also restore any additional release files:
+`--revert` first checks that `/etc/os-release.pre-ageless` exists (it changes nothing otherwise). It then restores each identity file from its `.pre-ageless` backup, deletes the backups, and removes the files the conversion created under `/etc/ageless/`. On most distributions `/etc/os-release`, `/etc/system-release` and `/etc/redhat-release` are symbolic links; the conversion replaces each link with a regular file, records the link target in `<file>.pre-ageless.link`, and `--revert` puts the link back. `--revert --dry-run` lists what would be restored.
 
-```bash
-# Restore if backups exist
-[ -f /etc/system-release.pre-ageless ] && sudo cp /etc/system-release.pre-ageless /etc/system-release
-[ -f /etc/redhat-release.pre-ageless ] && sudo cp /etc/redhat-release.pre-ageless /etc/redhat-release
-[ -f /etc/fedora-release.pre-ageless ] && sudo cp /etc/fedora-release.pre-ageless /etc/fedora-release
-[ -f /etc/lsb-release.pre-ageless ]   && sudo cp /etc/lsb-release.pre-ageless /etc/lsb-release
-```
+To revert by hand, copy each `.pre-ageless` backup over its file; for a file that was a symlink, recreate the link from the target stored in its `.pre-ageless.link` file with `ln -s`.
 
 ## Files Created
 
@@ -117,6 +116,8 @@ On Fedora/RHEL systems, also restore any additional release files:
 |---|---|
 | `/etc/os-release` | Rewritten OS identity |
 | `/etc/os-release.pre-ageless` | Backup of original OS identity |
+| `/etc/*.pre-ageless.link` | Link target, for each backed-up file that was a symbolic link |
+| `/etc/*.pre-ageless.stale-<timestamp>` | An outdated backup from an earlier conversion, set aside when a new conversion starts on a system that is no longer Ageless |
 | `/etc/system-release.pre-ageless` | Backup (Fedora/RHEL only, if original exists) |
 | `/etc/redhat-release.pre-ageless` | Backup (RHEL family only, if original exists) |
 | `/etc/fedora-release.pre-ageless` | Backup (Fedora only, if original exists) |
@@ -130,13 +131,29 @@ This script runs as root and modifies system identity files. The following safeg
 
 - **`umask 022`** is set before creating any files, ensuring files in `/etc/` are never world-writable regardless of the calling environment
 - **Atomic file writes** — system files (`/etc/os-release`, release files) are written to a temp file first, then atomically renamed via `mv`, preventing corruption if interrupted mid-write
-- **Signal trap** — if interrupted (Ctrl+C / SIGTERM) during conversion, the script warns the user about the inconsistent state and provides recovery instructions
+- **Interrupt and error traps** — if interrupted (Ctrl+C / SIGTERM) or if a command fails part-way (read-only `/etc`, full disk, SELinux denial), the script warns that the system may be inconsistent and points to `--revert`. It does not roll back by itself: the identity files are written one after another, not all at once
 - **Interactive terminal required** — the script refuses to run with piped/redirected stdin, ensuring the legal consent prompts cannot be bypassed
 - **Strict argument parsing** — unknown flags are rejected with an error, preventing typos like `--flgrant` from silently running the wrong mode
 - **Precise distro detection** — only the `ID=` and `ID_LIKE=` fields of `/etc/os-release` are matched, preventing false positives from URLs or descriptions containing distro names
-- **Backup-before-modify** — original system files are backed up before any modifications, with clear restore instructions
+- **Backup-before-modify** — original system files are backed up before any modifications; a backup left by an earlier conversion of a different system is set aside instead of reused
+- **Image-based systems refused** — `/run/ostree-booted` stops the conversion unless `--force` is given
 
 **Note:** This script intentionally modifies `/etc/os-release` and related system identity files. This may affect package managers, monitoring tools, and cloud infrastructure agents that depend on accurate OS identification. Understand the implications before running on production systems.
+
+## Known Limitations
+
+- Only Fedora, in a throw-away container, has been exercised on a real OS image. Other families are untested. `tests/run.sh` exercises the script against a scratch directory laid out like Fedora's `/etc`, not against Debian or Ubuntu.
+- The effect of the changed identity on `rpm-ostree`, `bootc`, `unattended-upgrades`, `cloud-init`, release-upgrade tooling and package managers has not been tested. Try it on a throw-away machine first, not on a daily-use host.
+- On Ubuntu and Debian the script also rewrites `/etc/lsb-release` (`DISTRIB_ID=Ageless`); tools that match on it may behave differently.
+- The legal text the script prints and installs (California Civil Code sections, penalty amounts) is the project's own statement of position. It has not been reviewed by a lawyer and is not legal advice.
+
+## Tests
+
+```bash
+bash tests/run.sh
+```
+
+The tests run the script against a scratch directory through the `AGELESS_ETC` variable (root and a terminal are not needed, and the real `/etc` is never touched). They cover conversion, flagrant mode, revert with symbolic links, stale-backup handling, `--dry-run`, the ostree refusal and the failure message.
 
 ## Legal Disclaimer
 
