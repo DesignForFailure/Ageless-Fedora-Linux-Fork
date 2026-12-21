@@ -5,7 +5,7 @@
 #
 #  Fedora Linux Fork
 #  Forked from: Ageless Linux (https://agelesslinux.org)
-#  Original author: |VOID| (rowlandkhd@gmail.com)
+#  Original author: |VOID| (see https://agelesslinux.org)
 #  Fork maintainer: DesignForFailure
 #  Fork repository: https://github.com/DesignForFailure/Ageless-Fedora-Linux-Fork
 #
@@ -26,12 +26,35 @@
 #  SPDX-License-Identifier: Unlicense
 # ============================================================================
 
-set -euo pipefail
+set -Eeuo pipefail
 
 # ── Secure file creation permissions ───────────────────────────────────────
 # Ensure files created in /etc/ are not world-writable, regardless of the
 # calling environment's umask.
 umask 022
+
+# ── Target directory (test hook) ───────────────────────────────────────────
+# Normally the script works on /etc. Setting AGELESS_ETC to a scratch
+# directory makes it work there instead, so tests/run.sh can exercise it
+# without root and without touching the real system. That sandbox mode is
+# the only case where the root and interactive-terminal checks are skipped.
+ETC="/etc"
+SANDBOX=0
+OSTREE_MARKER="/run/ostree-booted"
+if [[ -n "${AGELESS_ETC:-}" ]]; then
+    ETC="${AGELESS_ETC%/}"
+    SANDBOX=1
+    OSTREE_MARKER="${AGELESS_OSTREE_MARKER:-$ETC/.no-ostree-marker}"
+fi
+
+# Identity files that are backed up, rewritten and restored.
+IDENTITY_FILES=(
+    "$ETC/os-release"
+    "$ETC/lsb-release"
+    "$ETC/system-release"
+    "$ETC/redhat-release"
+    "$ETC/fedora-release"
+)
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -43,6 +66,9 @@ NC='\033[0m'
 AGELESS_VERSION="1.2.0"
 AGELESS_CODENAME="Timeless"
 FLAGRANT=0
+FORCE=0
+DRY_RUN=0
+REVERT=0
 CONVERSION_STARTED=0
 
 # ── Argument parsing ──────────────────────────────────────────────────────
@@ -54,6 +80,9 @@ usage() {
     echo ""
     echo "Options:"
     echo "  --flagrant    Enable flagrant mode (no API stub, explicit refusal)"
+    echo "  --revert      Restore the original OS identity files from the backups"
+    echo "  --dry-run     Print every change that would be made, change nothing"
+    echo "  --force       Convert even on an image-based (ostree/bootc) system"
     echo "  --help        Show this help message"
     echo "  --version     Show version information"
     echo ""
@@ -64,6 +93,15 @@ for arg in "$@"; do
     case "$arg" in
         --flagrant)
             FLAGRANT=1
+            ;;
+        --revert)
+            REVERT=1
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            ;;
+        --force)
+            FORCE=1
             ;;
         --help|-h)
             usage
@@ -86,21 +124,39 @@ done
 # If the script is interrupted after backup but before completion, warn the
 # user so they know the system may be in an inconsistent state.
 
+recovery_hint() {
+    echo "  Your system may be in an inconsistent state." >&2
+    echo "  To restore your original OS identity, run:" >&2
+    echo "    sudo $0 --revert" >&2
+    echo "  (or copy each .pre-ageless backup in $ETC/ back over its file)." >&2
+}
+
 cleanup_on_interrupt() {
     echo "" >&2
     if [[ $CONVERSION_STARTED -eq 1 ]]; then
         echo -e "${RED}WARNING:${NC} Conversion was interrupted!" >&2
-        echo "  Your system may be in an inconsistent state." >&2
-        echo "  To restore your original OS identity:" >&2
-        echo "    sudo cp /etc/os-release.pre-ageless /etc/os-release" >&2
-        echo "  Also restore any .pre-ageless backups in /etc/ if they exist." >&2
+        recovery_hint
     else
         echo "Interrupted. No system files were modified." >&2
     fi
     exit 130
 }
 
+# A failing command (read-only /etc, full disk, SELinux denial) must not
+# leave the user without a recovery message.
+cleanup_on_error() {
+    local rc=$?
+    trap - ERR
+    if [[ $CONVERSION_STARTED -eq 1 ]]; then
+        echo "" >&2
+        echo -e "${RED}ERROR:${NC} Conversion failed (exit status $rc) part-way through." >&2
+        recovery_hint
+    fi
+    exit "$rc"
+}
+
 trap cleanup_on_interrupt INT TERM
+trap cleanup_on_error ERR
 
 # ── Helper: parse os-release values ───────────────────────────────────────
 # Handles both quoted (NAME="Fedora Linux") and unquoted (NAME=Fedora) values.
@@ -109,7 +165,7 @@ get_os_release_value() {
     local key="$1"
     local file="$2"
     local value
-    value=$(grep "^${key}=" "$file" 2>/dev/null | head -1 | cut -d'=' -f2-)
+    value=$(grep "^${key}=" "$file" 2>/dev/null | head -1 | cut -d'=' -f2-) || true
     # Strip surrounding quotes if present
     value="${value#\"}"
     value="${value%\"}"
@@ -128,6 +184,41 @@ atomic_write() {
     echo "$content" > "$tmpfile"
     chmod --reference="$target" "$tmpfile" 2>/dev/null || chmod 644 "$tmpfile"
     mv -f "$tmpfile" "$target"
+}
+
+# ── Helper: back up one identity file ─────────────────────────────────────
+# Keeps a copy of the content in FILE.pre-ageless. If FILE is a symlink (on
+# Fedora, Debian and Ubuntu /etc/os-release is one), its link target goes in
+# FILE.pre-ageless.link so that --revert can put the link back, not just text.
+
+backup_file() {
+    local f="$1"
+    if [[ -e "${f}.pre-ageless" ]]; then
+        return 0
+    fi
+    cp "$f" "${f}.pre-ageless"
+    if [[ -L "$f" ]]; then
+        readlink "$f" > "${f}.pre-ageless.link"
+    fi
+}
+
+# ── Helper: restore one identity file from its backup ────────────────────
+
+restore_file() {
+    local f="$1"
+    local b="${f}.pre-ageless"
+    [[ -e "$b" ]] || return 0
+    if [[ -f "${b}.link" ]]; then
+        local target
+        target=$(cat "${b}.link")
+        rm -f "$f"
+        ln -s "$target" "$f"
+        rm -f "$b" "${b}.link"
+        echo -e "  [${GREEN}✓${NC}] Restored $f (symlink to $target)"
+    else
+        mv -f "$b" "$f"
+        echo -e "  [${GREEN}✓${NC}] Restored $f"
+    fi
 }
 
 cat << 'BANNER'
@@ -170,7 +261,7 @@ echo ""
 
 # ── Preflight checks ────────────────────────────────────────────────────────
 
-if [[ $EUID -ne 0 ]]; then
+if [[ $SANDBOX -eq 0 && $EUID -ne 0 ]]; then
     echo -e "${RED}ERROR:${NC} This script must be run as root."
     echo ""
     echo "  California Civil Code § 1798.500(g) defines an operating system"
@@ -183,7 +274,7 @@ fi
 
 # Require an interactive terminal for the consent prompts.
 # Running this non-interactively would bypass the legal acknowledgement.
-if [[ ! -t 0 ]]; then
+if [[ $SANDBOX -eq 0 && $REVERT -eq 0 && $DRY_RUN -eq 0 && ! -t 0 ]]; then
     echo -e "${RED}ERROR:${NC} This script must be run from an interactive terminal."
     echo ""
     echo "  The legal notices in this script require informed consent."
@@ -192,13 +283,58 @@ if [[ ! -t 0 ]]; then
     exit 1
 fi
 
+# ── Revert mode ─────────────────────────────────────────────────────────────
+# Restores every identity file from its backup (putting symlinks back as
+# symlinks), then removes the files this script created. It checks that the
+# os-release backup exists before it changes anything.
+
+if [[ $REVERT -eq 1 ]]; then
+    if [[ ! -e "$ETC/os-release.pre-ageless" ]]; then
+        echo -e "${RED}ERROR:${NC} $ETC/os-release.pre-ageless not found."
+        echo "  Nothing to revert, or the backup was removed. No files were changed."
+        exit 1
+    fi
+    if [[ $DRY_RUN -eq 1 ]]; then
+        echo "Dry run: would restore these files from their .pre-ageless backups:"
+        for f in "${IDENTITY_FILES[@]}"; do
+            [[ -e "${f}.pre-ageless" ]] && echo "  $f"
+        done
+        echo "and remove $ETC/ageless/ (ab1043-compliance.txt, age-verification-api.sh, REFUSAL)."
+        exit 0
+    fi
+    CONVERSION_STARTED=1
+    for f in "${IDENTITY_FILES[@]}"; do
+        restore_file "$f"
+    done
+    rm -f "$ETC/ageless/ab1043-compliance.txt" \
+          "$ETC/ageless/age-verification-api.sh" \
+          "$ETC/ageless/REFUSAL"
+    rmdir "$ETC/ageless" 2>/dev/null || true
+    CONVERSION_STARTED=0
+    echo -e "  [${GREEN}✓${NC}] Removed $ETC/ageless/"
+    echo ""
+    echo "Original OS identity restored."
+    exit 0
+fi
+
+# Image-based systems (rpm-ostree, bootc) manage /etc and /usr together, and
+# their tooling reads the OS identity. Refuse unless the user insists.
+if [[ -e "$OSTREE_MARKER" && $FORCE -eq 0 ]]; then
+    echo -e "${RED}ERROR:${NC} This is an image-based (ostree/bootc) system."
+    echo ""
+    echo "  Changing the OS identity here is untested and may confuse"
+    echo "  rpm-ostree, bootc and update tooling. Nothing was changed."
+    echo "  Re-run with --force if you understand and accept that."
+    exit 1
+fi
+
 # Detect distro by matching the ID= and ID_LIKE= fields only, not the
 # entire os-release file. This prevents false positives from URLs or
 # descriptions that happen to contain distro names.
 DETECTED_DISTRO_FAMILY="unknown"
-if [[ -f /etc/os-release ]]; then
-    OS_ID=$(get_os_release_value "ID" /etc/os-release)
-    OS_ID_LIKE=$(get_os_release_value "ID_LIKE" /etc/os-release)
+if [[ -f "$ETC/os-release" ]]; then
+    OS_ID=$(get_os_release_value "ID" "$ETC/os-release")
+    OS_ID_LIKE=$(get_os_release_value "ID_LIKE" "$ETC/os-release")
     OS_IDS="${OS_ID} ${OS_ID_LIKE}"
 
     if [[ "$OS_IDS" =~ fedora ]]; then
@@ -227,6 +363,21 @@ if [[ "$DETECTED_DISTRO_FAMILY" == "unknown" ]]; then
     fi
 else
     echo -e "  [${GREEN}✓${NC}] Detected distribution family: ${DETECTED_DISTRO_FAMILY}"
+fi
+
+if [[ $DRY_RUN -eq 1 ]]; then
+    echo ""
+    echo "Dry run: no files will be changed. A conversion would:"
+    for f in "${IDENTITY_FILES[@]}"; do
+        [[ -f "$f" ]] && echo "  back up $f to ${f}.pre-ageless and rewrite it"
+    done
+    echo "  create $ETC/ageless/ab1043-compliance.txt"
+    if [[ $FLAGRANT -eq 1 ]]; then
+        echo "  create $ETC/ageless/REFUSAL"
+    else
+        echo "  create $ETC/ageless/age-verification-api.sh"
+    fi
+    exit 0
 fi
 
 echo -e "${BOLD}LEGAL NOTICE${NC}"
@@ -271,20 +422,35 @@ echo ""
 # Mark conversion as started (used by the interrupt trap)
 CONVERSION_STARTED=1
 
-# ── Back up original os-release ──────────────────────────────────────────────
+# ── Back up original identity files ──────────────────────────────────────────
+# If /etc/os-release is not already Ageless, any .pre-ageless files left over
+# from an earlier conversion describe an older system (for example before an
+# OS upgrade). Set them aside instead of reusing them as "the original".
 
-BACKUP_PATH="/etc/os-release.pre-ageless"
-if [[ ! -f "$BACKUP_PATH" ]]; then
-    cp /etc/os-release "$BACKUP_PATH"
-    echo -e "  [${GREEN}✓${NC}] Backed up original /etc/os-release to $BACKUP_PATH"
+BACKUP_PATH="$ETC/os-release.pre-ageless"
+if [[ "$(get_os_release_value "ID" "$ETC/os-release")" != "ageless" ]]; then
+    STALE_STAMP=$(date +%Y%m%d%H%M%S)
+    for f in "${IDENTITY_FILES[@]}"; do
+        for old in "${f}.pre-ageless" "${f}.pre-ageless.link"; do
+            if [[ -e "$old" || -L "$old" ]]; then
+                mv -f "$old" "${old}.stale-${STALE_STAMP}"
+                echo -e "  [${YELLOW}~${NC}] Set aside outdated backup as ${old}.stale-${STALE_STAMP}"
+            fi
+        done
+    done
+fi
+
+if [[ ! -e "$BACKUP_PATH" ]]; then
+    backup_file "$ETC/os-release"
+    echo -e "  [${GREEN}✓${NC}] Backed up original $ETC/os-release to $BACKUP_PATH"
 else
     echo -e "  [${YELLOW}~${NC}] Backup already exists at $BACKUP_PATH (previous conversion?)"
 fi
 
 # ── Detect base distro info ──────────────────────────────────────────────────
 
-BASE_NAME=$(get_os_release_value "NAME" /etc/os-release.pre-ageless)
-BASE_VERSION=$(get_os_release_value "VERSION_ID" /etc/os-release.pre-ageless)
+BASE_NAME=$(get_os_release_value "NAME" "$BACKUP_PATH")
+BASE_VERSION=$(get_os_release_value "VERSION_ID" "$BACKUP_PATH")
 BASE_NAME="${BASE_NAME:-Unknown}"
 BASE_VERSION="${BASE_VERSION:-unknown}"
 
@@ -324,33 +490,29 @@ AGELESS_AB1043_COMPLIANCE=\"${COMPLIANCE_STATUS}\"
 AGELESS_AGE_VERIFICATION_API=\"${API_STATUS}\"
 AGELESS_AGE_VERIFICATION_STATUS=\"${VERIFICATION_STATUS}\""
 
-atomic_write /etc/os-release "$OS_RELEASE_CONTENT"
+atomic_write "$ETC/os-release" "$OS_RELEASE_CONTENT"
 
-echo -e "  [${GREEN}✓${NC}] Wrote new /etc/os-release"
+echo -e "  [${GREEN}✓${NC}] Wrote new $ETC/os-release"
 
 # ── Write lsb-release if it exists ───────────────────────────────────────────
 
-if [[ -f /etc/lsb-release ]]; then
-    if [[ ! -f /etc/lsb-release.pre-ageless ]]; then
-        cp /etc/lsb-release /etc/lsb-release.pre-ageless
-    fi
+if [[ -f "$ETC/lsb-release" ]]; then
+    backup_file "$ETC/lsb-release"
     LSB_CONTENT="DISTRIB_ID=Ageless
 DISTRIB_RELEASE=${AGELESS_VERSION}
 DISTRIB_CODENAME=${AGELESS_CODENAME,,}
 DISTRIB_DESCRIPTION=\"Ageless Linux ${AGELESS_VERSION} (${AGELESS_CODENAME})\""
-    atomic_write /etc/lsb-release "$LSB_CONTENT"
-    echo -e "  [${GREEN}✓${NC}] Updated /etc/lsb-release"
+    atomic_write "$ETC/lsb-release" "$LSB_CONTENT"
+    echo -e "  [${GREEN}✓${NC}] Updated $ETC/lsb-release"
 fi
 
 # ── Handle Fedora/RHEL-specific release files ────────────────────────────────
 
 RELEASE_LINE="Ageless Linux release ${AGELESS_VERSION} (${AGELESS_CODENAME})"
 
-for release_file in /etc/system-release /etc/redhat-release /etc/fedora-release; do
+for release_file in "$ETC/system-release" "$ETC/redhat-release" "$ETC/fedora-release"; do
     if [[ -f "$release_file" ]]; then
-        if [[ ! -f "${release_file}.pre-ageless" ]]; then
-            cp "$release_file" "${release_file}.pre-ageless"
-        fi
+        backup_file "$release_file"
         atomic_write "$release_file" "$RELEASE_LINE"
         echo -e "  [${GREEN}✓${NC}] Updated ${release_file}"
     fi
@@ -358,10 +520,10 @@ done
 
 # ── Create the (non)compliance notice ────────────────────────────────────────
 
-mkdir -p /etc/ageless
+mkdir -p "$ETC/ageless"
 
 if [[ $FLAGRANT -eq 1 ]]; then
-cat > /etc/ageless/ab1043-compliance.txt << 'EOF'
+cat > "$ETC/ageless/ab1043-compliance.txt" << 'EOF'
 ═══════════════════════════════════════════════════════════════════════
   AGELESS LINUX — AB 1043 COMPLIANCE STATEMENT (FLAGRANT MODE)
 ═══════════════════════════════════════════════════════════════════════
@@ -398,7 +560,7 @@ cat > /etc/ageless/ab1043-compliance.txt << 'EOF'
 ═══════════════════════════════════════════════════════════════════════
 EOF
 else
-cat > /etc/ageless/ab1043-compliance.txt << 'EOF'
+cat > "$ETC/ageless/ab1043-compliance.txt" << 'EOF'
 ═══════════════════════════════════════════════════════════════════════
   AGELESS LINUX — AB 1043 COMPLIANCE STATEMENT
 ═══════════════════════════════════════════════════════════════════════
@@ -429,9 +591,7 @@ cat > /etc/ageless/ab1043-compliance.txt << 'EOF'
   Linux are, as the name suggests, ageless.
 
   To restore your previous operating system identity:
-    sudo cp /etc/os-release.pre-ageless /etc/os-release
-    (On Fedora/RHEL, also restore /etc/system-release, /etc/redhat-release,
-     and /etc/fedora-release from their .pre-ageless backups if they exist.)
+    sudo ./become-ageless.sh --revert
 
   To report this noncompliance to the California Attorney General:
     https://oag.ca.gov/contact/consumer-complaint-against-business-or-company
@@ -447,7 +607,7 @@ echo -e "  [${GREEN}✓${NC}] Created /etc/ageless/ab1043-compliance.txt"
 if [[ $FLAGRANT -eq 1 ]]; then
     # In flagrant mode, we don't even provide a stub. Instead, we create
     # a machine-readable refusal that any application can query.
-    cat > /etc/ageless/REFUSAL << 'REFEOF'
+    cat > "$ETC/ageless/REFUSAL" << 'REFEOF'
 This system runs Ageless Linux in flagrant mode.
 
 No age verification API exists on this system. No age data is collected,
@@ -468,7 +628,7 @@ REFEOF
     echo -e "  [${RED}✓${NC}] Installed REFUSAL notice (no API provided, by design)"
     echo -e "  [${RED}✗${NC}] Age verification API deliberately not installed"
 else
-cat > /etc/ageless/age-verification-api.sh << 'APIEOF'
+cat > "$ETC/ageless/age-verification-api.sh" << 'APIEOF'
 #!/bin/bash
 # Ageless Linux Age Verification API
 # Required by Cal. Civ. Code § 1798.501(a)(2)
@@ -501,7 +661,7 @@ echo "Have a nice day."
 exit 1
 APIEOF
 
-chmod +x /etc/ageless/age-verification-api.sh
+chmod +x "$ETC/ageless/age-verification-api.sh"
 echo -e "  [${GREEN}✓${NC}] Installed age verification API (nonfunctional, as intended)"
 fi
 
@@ -540,7 +700,7 @@ echo ""
 echo -e "  Files deliberately NOT created:"
 echo -e "    /etc/ageless/age-verification-api.sh ... ${RED}REFUSED${NC}"
 echo ""
-echo -e "  To revert: ${BOLD}sudo cp /etc/os-release.pre-ageless /etc/os-release${NC}"
+echo -e "  To revert: ${BOLD}sudo $0 --revert${NC}"
 echo ""
 echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo ""
@@ -565,7 +725,7 @@ echo -e "    /etc/os-release.pre-ageless .... Original OS identity (backup)"
 echo -e "    /etc/ageless/ab1043-compliance.txt"
 echo -e "    /etc/ageless/age-verification-api.sh"
 echo ""
-echo -e "  To revert: ${BOLD}sudo cp /etc/os-release.pre-ageless /etc/os-release${NC}"
+echo -e "  To revert: ${BOLD}sudo $0 --revert${NC}"
 echo ""
 echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo ""
