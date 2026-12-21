@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 DesignForFailure
+# SPDX-License-Identifier: Unlicense
+
+version = 1
+
+# Upstream carries an SPDX tag (Unlicense) in become-ageless.sh and no
+# copyright notice; the fork keeps that and adds no new terms.
+[[annotations]]
+path = ["become-ageless.sh", "README.md", "CONTRIBUTING.md", "LICENSE", ".gitignore"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "NONE"
+SPDX-License-Identifier = "Unlicense"
