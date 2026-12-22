@@ -106,7 +106,7 @@ Unknown arguments are rejected with an error to prevent accidental misconfigurat
 sudo ./become-ageless.sh --revert
 ```
 
-`--revert` first checks that `/etc/os-release.pre-ageless` exists (it changes nothing otherwise). It then restores each identity file from its `.pre-ageless` backup, deletes the backups, and removes the files the conversion created under `/etc/ageless/`. On most distributions `/etc/os-release`, `/etc/system-release` and `/etc/redhat-release` are symbolic links; the conversion replaces each link with a regular file, records the link target in `<file>.pre-ageless.link`, and `--revert` puts the link back. `--revert --dry-run` lists what would be restored.
+`--revert` first checks that `/etc/os-release.pre-ageless` exists (it changes nothing otherwise). It then restores each unchanged identity file from its `.pre-ageless` backup, deletes the backups, and removes the files the conversion created under `/etc/ageless/`. On most distributions `/etc/os-release`, `/etc/system-release` and `/etc/redhat-release` are symbolic links; the conversion replaces each link with a regular file, records the link target in `<file>.pre-ageless.link`, and `--revert` puts the link back. A file is restored only if it is still what the conversion wrote (the conversion records a SHA-256 checksum of each file it writes, in `<file>.pre-ageless.sum`). If a file changed afterwards, for example because a package or release upgrade rewrote `/etc/lsb-release` or a release file, `--revert` keeps the current file, saves its backup beside it as `<file>.pre-ageless.stale-<timestamp>`, and tells you which files it kept. `--revert --dry-run` lists what would be restored and what would be kept.
 
 To revert by hand, copy each `.pre-ageless` backup over its file; for a file that was a symlink, recreate the link from the target stored in its `.pre-ageless.link` file with `ln -s`.
 
@@ -132,7 +132,7 @@ This script runs as root and modifies system identity files. The following safeg
 - **`umask 022`** is set before creating any files, ensuring files in `/etc/` are never world-writable regardless of the calling environment
 - **Atomic file writes** — system files (`/etc/os-release`, release files) are written to a temp file first, then atomically renamed via `mv`, preventing corruption if interrupted mid-write
 - **Interrupt and error traps** — if interrupted (Ctrl+C / SIGTERM) or if a command fails part-way (read-only `/etc`, full disk, SELinux denial), the script warns that the system may be inconsistent and points to `--revert`. It does not roll back by itself: the identity files are written one after another, not all at once
-- **Interactive terminal required** — the script refuses to run with piped/redirected stdin, ensuring the legal consent prompts cannot be bypassed
+- **Interactive terminal required** — the script refuses to run with piped/redirected stdin, so the legal consent prompts are not skipped by piping input. The `AGELESS_ETC` test variable skips the root, terminal and ostree checks, but only for a scratch directory: the script refuses it when it resolves to `/etc` or `/`. Anyone who edits the script can of course remove any check
 - **Strict argument parsing** — unknown flags are rejected with an error, preventing typos like `--flgrant` from silently running the wrong mode
 - **Precise distro detection** — only the `ID=` and `ID_LIKE=` fields of `/etc/os-release` are matched, preventing false positives from URLs or descriptions containing distro names
 - **Backup-before-modify** — original system files are backed up before any modifications; a backup left by an earlier conversion of a different system is set aside instead of reused
@@ -153,7 +153,7 @@ This script runs as root and modifies system identity files. The following safeg
 bash tests/run.sh
 ```
 
-The tests run the script against a scratch directory through the `AGELESS_ETC` variable (root and a terminal are not needed, and the real `/etc` is never touched). They cover conversion, flagrant mode, revert with symbolic links, stale-backup handling, `--dry-run`, the ostree refusal and the failure message.
+The tests run the script against a scratch directory through the `AGELESS_ETC` variable (root and a terminal are not needed, and the script refuses `AGELESS_ETC` when it points at the real `/etc` or `/`). They cover conversion, flagrant mode, revert with symbolic links, revert after a file changed (it keeps the newer file), stale-backup handling, `--dry-run`, the ostree refusal and the failure message.
 
 ## Legal Disclaimer
 

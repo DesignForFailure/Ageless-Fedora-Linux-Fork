@@ -51,6 +51,8 @@ check "standard mode installs the stub API" test -x "$E/ageless/age-verification
 check "link target recorded for os-release" test "$(cat "$E/os-release.pre-ageless.link")" = "../usr-lib/os-release"
 
 # 2. Revert restores links, content and removes created files.
+check "before revert: os-release is a regular Ageless file" grep -q '^ID=ageless' "$E/os-release"
+check "before revert: a checksum was recorded for os-release" test -s "$E/os-release.pre-ageless.sum"
 run "$E" --revert >"$WORK/out2" 2>&1
 check "revert: os-release symlink restored" test -L "$E/os-release"
 check "revert: os-release link target identical" test "$(readlink "$E/os-release")" = "../usr-lib/os-release"
@@ -58,7 +60,7 @@ check "revert: system-release symlink restored" test "$(readlink "$E/system-rele
 check "revert: redhat-release symlink restored" test "$(readlink "$E/redhat-release")" = "fedora-release"
 check "revert: fedora-release content restored" grep -q 'Fedora release 45' "$E/fedora-release"
 check "revert: /etc/ageless removed" test ! -e "$E/ageless"
-check "revert: no backups left" test -z "$(ls "$E" | grep pre-ageless)"
+check "revert: no backups left" test -z "$(compgen -G "$E/*pre-ageless*")"
 check "revert: os-release reads Fedora again" grep -q '^ID=fedora' "$E/os-release"
 
 # 3. Revert without a backup refuses and changes nothing.
@@ -121,10 +123,46 @@ yes2 | run "$E" >"$WORK/out11" 2>&1; rc=$?
 check "mid-run failure exits non-zero" test "$rc" -ne 0
 check "mid-run failure prints recovery hint" grep -q -- '--revert' "$WORK/out11"
 rm -f "$E/ageless"
+check "before revert: the failed run did change os-release" grep -q '^ID=ageless' "$E/os-release"
 run "$E" --revert >/dev/null 2>&1
 check "revert recovers from the failed run" test -L "$E/os-release"
 
-# 12. Real mode (no sandbox) still refuses without root.
+# 12. A file changed after the conversion (an upgrade) is not overwritten by --revert.
+make_etc "$E"
+printf 'DISTRIB_ID=Test\nDISTRIB_RELEASE=1.0\n' > "$E/lsb-release"
+yes2 | run "$E" >/dev/null 2>&1
+check "upgrade case: lsb-release was converted" grep -q '^DISTRIB_ID=Ageless' "$E/lsb-release"
+printf 'DISTRIB_ID=Test\nDISTRIB_RELEASE=2.0\n' > "$E/lsb-release"   # simulated upgrade
+run "$E" --revert --dry-run >"$WORK/out12d" 2>&1
+check "revert dry-run says it would keep lsb-release" grep -q 'keep .*lsb-release' "$WORK/out12d"
+check "revert dry-run leaves the backup in place" test -e "$E/lsb-release.pre-ageless"
+run "$E" --revert >"$WORK/out12" 2>&1; rc=$?
+check "upgrade case: revert exits 0" test "$rc" -eq 0
+check "upgrade case: newer lsb-release is kept" grep -q 'DISTRIB_RELEASE=2.0' "$E/lsb-release"
+check "upgrade case: old content is not restored" test -z "$(grep 'DISTRIB_RELEASE=1.0' "$E/lsb-release")"
+check "upgrade case: backup saved beside it" test -s "$(compgen -G "$E/lsb-release.pre-ageless.stale-*" | head -1)"
+check "upgrade case: user is told what was kept" grep -q 'Kept .*lsb-release' "$WORK/out12"
+check "upgrade case: other files are still restored" test -L "$E/os-release"
+check "upgrade case: /etc/ageless removed" test ! -e "$E/ageless"
+
+# 13. Revert restores a file that is the same as the conversion left it, and
+#     a symlink that points where the original did.
+make_etc "$E"
+yes2 | run "$E" >/dev/null 2>&1
+rm -f "$E/os-release"; ln -s ../usr-lib/os-release "$E/os-release"   # package re-created the link
+run "$E" --revert >"$WORK/out13" 2>&1
+check "relinked os-release: revert restores the link" test "$(readlink "$E/os-release")" = "../usr-lib/os-release"
+check "relinked os-release: no stale files" test -z "$(compgen -G "$E/*stale*")"
+
+# 14. The test hook is refused for the real /etc and /.
+for target in /etc /etc/ / "$WORK/to-etc"; do
+    [[ "$target" == "$WORK/to-etc" ]] && ln -sfn /etc "$target"
+    AGELESS_ETC="$target" bash "$SCRIPT" --dry-run >"$WORK/out14" 2>&1; rc=$?
+    check "AGELESS_ETC=$(basename "${target:-/}") refused" test "$rc" -eq 1
+    check "AGELESS_ETC=$(basename "${target:-/}") refusal says why" grep -q 'test-only' "$WORK/out14"
+done
+
+# 15. Real mode (no sandbox) still refuses without root.
 if [[ $EUID -ne 0 ]]; then
     bash "$SCRIPT" </dev/null >"$WORK/out12" 2>&1; rc=$?
     check "non-root real run refused" test "$rc" -eq 1

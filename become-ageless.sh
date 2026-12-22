@@ -37,11 +37,20 @@ umask 022
 # Normally the script works on /etc. Setting AGELESS_ETC to a scratch
 # directory makes it work there instead, so tests/run.sh can exercise it
 # without root and without touching the real system. That sandbox mode is
-# the only case where the root and interactive-terminal checks are skipped.
+# the only case where the root and interactive-terminal checks are skipped,
+# and it is refused when it resolves to the real /etc or /.
 ETC="/etc"
 SANDBOX=0
 OSTREE_MARKER="/run/ostree-booted"
 if [[ -n "${AGELESS_ETC:-}" ]]; then
+    # The hook skips the root, terminal and ostree checks, so it must never
+    # be able to point at the real system. -ef compares device and inode, so
+    # it also catches symlinks, "/etc/../etc" and bind mounts of /etc or /.
+    if [[ "$AGELESS_ETC" -ef /etc || "$AGELESS_ETC" -ef / ]]; then
+        echo "ERROR: AGELESS_ETC is a test-only variable and may not point at /etc or /." >&2
+        echo "       Nothing was changed. Unset it to convert the real system." >&2
+        exit 1
+    fi
     ETC="${AGELESS_ETC%/}"
     SANDBOX=1
     OSTREE_MARKER="${AGELESS_OSTREE_MARKER:-$ETC/.no-ostree-marker}"
@@ -184,6 +193,9 @@ atomic_write() {
     echo "$content" > "$tmpfile"
     chmod --reference="$target" "$tmpfile" 2>/dev/null || chmod 644 "$tmpfile"
     mv -f "$tmpfile" "$target"
+    # Remember what this script wrote, so --revert can tell whether the file
+    # was changed afterwards (for example by a package or release upgrade).
+    sha256sum "$target" | cut -d' ' -f1 > "${target}.pre-ageless.sum"
 }
 
 # ── Helper: back up one identity file ─────────────────────────────────────
@@ -202,21 +214,65 @@ backup_file() {
     fi
 }
 
+# ── Helper: decide what --revert does with one identity file ──────────────
+# Prints "none" (no backup), "restore", or "keep". A file is restored only if
+# it is still what the conversion wrote: its checksum equals the one recorded
+# by atomic_write, or it is a symlink again pointing where the original did,
+# or it is gone. Anything else was changed after the conversion (for example
+# by an upgrade) and the backup would overwrite newer, correct content.
+
+revert_decision() {
+    local f="$1"
+    local b="${f}.pre-ageless"
+    if [[ ! -e "$b" ]]; then
+        echo none
+    elif [[ ! -e "$f" && ! -L "$f" ]]; then
+        echo restore
+    elif [[ -L "$f" && -f "${b}.link" && "$(readlink "$f")" == "$(cat "${b}.link")" ]]; then
+        echo restore
+    elif [[ -f "${b}.sum" && ! -L "$f" && "$(sha256sum "$f" | cut -d' ' -f1)" == "$(cat "${b}.sum")" ]]; then
+        echo restore
+    elif [[ ! -f "${b}.sum" && -f "$f" && ! -L "$f" ]] && grep -qE '^(ID=ageless|DISTRIB_ID=Ageless|Ageless Linux release )' "$f"; then
+        # Converted by a version that recorded no checksum: fall back to
+        # recognising the content this script writes.
+        echo restore
+    else
+        echo keep
+    fi
+}
+
 # ── Helper: restore one identity file from its backup ────────────────────
+
+REVERT_KEPT=0
+REVERT_STAMP=$(date +%Y%m%d%H%M%S)
 
 restore_file() {
     local f="$1"
     local b="${f}.pre-ageless"
-    [[ -e "$b" ]] || return 0
-    if [[ -f "${b}.link" ]]; then
+    local decision
+    decision=$(revert_decision "$f")
+    [[ "$decision" != none ]] || return 0
+    if [[ "$decision" == keep ]]; then
+        # Keep the current file; save the backup beside it for the user.
+        local part
+        for part in "" ".link"; do
+            if [[ -e "${b}${part}" || -L "${b}${part}" ]]; then
+                mv -f "${b}${part}" "${b}${part}.stale-${REVERT_STAMP}"
+            fi
+        done
+        rm -f "${b}.sum"
+        REVERT_KEPT=$((REVERT_KEPT + 1))
+        echo -e "  [${YELLOW}~${NC}] Kept $f: it changed after the conversion. Backup saved as ${b}.stale-${REVERT_STAMP}"
+    elif [[ -f "${b}.link" ]]; then
         local target
         target=$(cat "${b}.link")
         rm -f "$f"
         ln -s "$target" "$f"
-        rm -f "$b" "${b}.link"
+        rm -f "$b" "${b}.link" "${b}.sum"
         echo -e "  [${GREEN}✓${NC}] Restored $f (symlink to $target)"
     else
         mv -f "$b" "$f"
+        rm -f "${b}.sum"
         echo -e "  [${GREEN}✓${NC}] Restored $f"
     fi
 }
@@ -295,9 +351,12 @@ if [[ $REVERT -eq 1 ]]; then
         exit 1
     fi
     if [[ $DRY_RUN -eq 1 ]]; then
-        echo "Dry run: would restore these files from their .pre-ageless backups:"
+        echo "Dry run: revert would act on these files:"
         for f in "${IDENTITY_FILES[@]}"; do
-            [[ -e "${f}.pre-ageless" ]] && echo "  $f"
+            case "$(revert_decision "$f")" in
+                restore) echo "  restore $f from ${f}.pre-ageless" ;;
+                keep)    echo "  keep $f (changed after the conversion); save its backup as ${f}.pre-ageless.stale-<timestamp>" ;;
+            esac
         done
         echo "and remove $ETC/ageless/ (ab1043-compliance.txt, age-verification-api.sh, REFUSAL)."
         exit 0
@@ -313,7 +372,13 @@ if [[ $REVERT -eq 1 ]]; then
     CONVERSION_STARTED=0
     echo -e "  [${GREEN}✓${NC}] Removed $ETC/ageless/"
     echo ""
-    echo "Original OS identity restored."
+    if [[ $REVERT_KEPT -gt 0 ]]; then
+        echo -e "${YELLOW}Reverted, except $REVERT_KEPT file(s) that changed after the conversion.${NC}"
+        echo "  Those files were kept as they are, and their backups were saved beside them"
+        echo "  as *.pre-ageless.stale-*. Compare them and restore by hand only if you want to."
+    else
+        echo "Original OS identity restored."
+    fi
     exit 0
 fi
 
@@ -431,7 +496,7 @@ BACKUP_PATH="$ETC/os-release.pre-ageless"
 if [[ "$(get_os_release_value "ID" "$ETC/os-release")" != "ageless" ]]; then
     STALE_STAMP=$(date +%Y%m%d%H%M%S)
     for f in "${IDENTITY_FILES[@]}"; do
-        for old in "${f}.pre-ageless" "${f}.pre-ageless.link"; do
+        for old in "${f}.pre-ageless" "${f}.pre-ageless.link" "${f}.pre-ageless.sum"; do
             if [[ -e "$old" || -L "$old" ]]; then
                 mv -f "$old" "${old}.stale-${STALE_STAMP}"
                 echo -e "  [${YELLOW}~${NC}] Set aside outdated backup as ${old}.stale-${STALE_STAMP}"
