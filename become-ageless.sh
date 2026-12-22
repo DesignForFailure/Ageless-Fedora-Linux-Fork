@@ -39,16 +39,25 @@ umask 022
 # without root and without touching the real system. Only in that sandbox
 # mode are the root, interactive-terminal and ostree checks skipped, so the
 # override is accepted only when ALL of these hold (see the README):
-#   1. it is a directory owned by the user running the script;
-#   2. its resolved path is strictly inside /tmp, /var/tmp or $HOME (each
-#      resolved too), and none of those is itself a system location;
-#   3. it is not, and is not inside, /, /etc, /usr, /lib*, /bin, /sbin, /var,
-#      /boot, /opt, /run, /proc, /sys or /dev (resolved targets included);
-#   4. it holds no identity file that is the same file (device and inode) as
-#      one of the real system's.
-# The script enters the directory once with "cd -P", checks the directory it
-# is now in (not a path), and from then on uses only names relative to it,
-# so swapping a symlink afterwards cannot redirect any write.
+#   1. the directory is owned by the user running the script and neither
+#      group nor others can write to it (mode & 022 is zero);
+#   2. its resolved path is strictly inside /tmp, /var/tmp or the home
+#      directory the account database lists for the real user id ($HOME as
+#      the caller set it is NOT used), each resolved too;
+#   3. every directory from it up to and including that allowed root is owned
+#      by root or by the caller, and is not writable by group or others
+#      unless it has the sticky bit;
+#   4. it is not, and is not inside, /, /etc, /usr, /usr/lib, /usr/lib64,
+#      /usr/local, /lib, /lib64, /bin, /sbin, /var (except /var/tmp), /boot,
+#      /opt, /run, /proc, /sys or /dev (resolved targets included);
+#   5. it holds no identity file that is the same file (device and inode) as
+#      one of the real system's;
+#   6. an existing ageless/ inside it is a real directory owned by the caller
+#      that group and others cannot write to.
+# The script enters the directory once with "cd -P" and from then on uses
+# only names relative to it. No file mode is ever set through a name that
+# already exists: new files are created as temporary files with their final
+# mode and renamed (mv -T) or hard-linked (backups) into place.
 ETC="/etc"
 ETC_SHOW="/etc"
 SANDBOX=0
@@ -59,16 +68,42 @@ if [[ -n "${AGELESS_ETC:-}" ]]; then
         echo "       Nothing was changed. Unset it to convert the real system." >&2
         exit 1
     }
+    # True if DIR is writable by group or others (any of the 022 bits).
+    others_can_write() {
+        local m
+        m=$(stat -c %a -- "$1" 2>/dev/null) || return 0
+        (( (8#$m & 8#022) != 0 ))
+    }
     cd -P -- "$AGELESS_ETC" 2>/dev/null || sandbox_refuse "not a directory I can enter."
     HERE_P=$(pwd -P)
     [[ "$(stat -c %u .)" == "$EUID" ]] || sandbox_refuse "the directory is not owned by you."
-    ok=0
-    for root in /tmp /var/tmp "${HOME:-}"; do
+    if others_can_write .; then
+        sandbox_refuse "group or others can write to the directory."
+    fi
+    # The home directory comes from the account database for the real user
+    # id, never from $HOME.
+    PASSWD_HOME=$(getent passwd "$(id -ru)" 2>/dev/null | cut -d: -f6) || PASSWD_HOME=""
+    ROOT_P=""
+    for root in /tmp /var/tmp "$PASSWD_HOME"; do
         [[ -n "$root" ]] || continue
         rp=$(cd -P -- "$root" 2>/dev/null && pwd -P) || continue
-        [[ "$rp" != / && "$HERE_P" == "$rp"/* ]] && ok=1
+        if [[ "$rp" != / && "$HERE_P" == "$rp"/* ]]; then
+            if [[ -z "$ROOT_P" || ${#rp} -lt ${#ROOT_P} ]]; then ROOT_P="$rp"; fi
+        fi
     done
-    [[ $ok -eq 1 ]] || sandbox_refuse "the directory is not inside /tmp, /var/tmp or your home."
+    [[ -n "$ROOT_P" ]] || sandbox_refuse "the directory is not inside /tmp, /var/tmp or your home directory."
+    anc="$HERE_P"
+    while [[ "$anc" != "$ROOT_P" ]]; do
+        anc=$(dirname -- "$anc")
+        au=$(stat -c %u -- "$anc" 2>/dev/null) || sandbox_refuse "cannot inspect a parent directory."
+        if [[ "$au" != 0 && "$au" != "$EUID" ]]; then
+            sandbox_refuse "a parent directory ($anc) belongs to another user."
+        fi
+        am=$(stat -c %a -- "$anc")
+        if (( (8#$am & 8#022) != 0 && (8#$am & 8#1000) == 0 )); then
+            sandbox_refuse "a parent directory ($anc) is writable by others and has no sticky bit."
+        fi
+    done
     for sysdir in / /etc /usr /usr/lib /usr/lib64 /usr/local /lib /lib64 /bin /sbin \
                   /var /boot /opt /run /proc /sys /dev; do
         [[ -e "$sysdir" ]] || continue
@@ -76,7 +111,11 @@ if [[ -n "${AGELESS_ETC:-}" ]]; then
         if [[ . -ef "$sysdir" || "$HERE_P" == "$rp" ]]; then
             sandbox_refuse "the directory is a system location."
         fi
-        if [[ "$sysdir" != / && "$sysdir" != /var && "$HERE_P" == "$rp"/* ]]; then
+        if [[ "$sysdir" != / && "$HERE_P" == "$rp"/* ]]; then
+            # /var/tmp is the one place inside /var that is allowed.
+            if [[ "$sysdir" == /var && "$HERE_P" == "$(cd -P -- /var/tmp 2>/dev/null && pwd -P)"/* ]]; then
+                continue
+            fi
             sandbox_refuse "the directory is inside a system location."
         fi
     done
@@ -87,11 +126,33 @@ if [[ -n "${AGELESS_ETC:-}" ]]; then
             fi
         done
     done
+    if [[ -L ageless ]]; then
+        sandbox_refuse "ageless/ inside it is a symbolic link."
+    elif [[ -d ageless ]]; then
+        [[ "$(stat -c %u ageless)" == "$EUID" ]] || sandbox_refuse "ageless/ inside it is not owned by you."
+        if others_can_write ageless; then
+            sandbox_refuse "group or others can write to ageless/ inside it."
+        fi
+    fi
+    # A stable handle on the directory, so ageless/ can be checked to be
+    # directly inside it after "cd -P" (see enter_ageless).
+    exec {SB_FD}<.
     ETC="."
     ETC_SHOW="$HERE_P"
     SANDBOX=1
     OSTREE_MARKER="${AGELESS_OSTREE_MARKER:-./.no-ostree-marker}"
 fi
+
+# Sandbox only: step into ageless/ and confirm that the directory entered is
+# a directory owned by the caller whose parent is the sandbox directory
+# itself (not wherever a swapped symlink pointed) and that others cannot
+# write to it. On failure the caller must exit without writing anything.
+enter_ageless() {
+    cd -P -- ageless 2>/dev/null || return 1
+    [[ .. -ef /dev/fd/$SB_FD ]] || return 1
+    [[ "$(stat -c %u .)" == "$EUID" ]] || return 1
+    ! others_can_write .
+}
 
 # Identity files that are backed up, rewritten and restored.
 IDENTITY_FILES=(
@@ -244,15 +305,25 @@ atomic_write() {
 # FILE.pre-ageless.link so that --revert can put the link back, not just text.
 
 backup_file() {
-    local f="$1"
+    local f="$1" tmp
     if [[ -e "${f}.pre-ageless" || -L "${f}.pre-ageless" ]]; then
         return 0
     fi
-    # noclobber makes the shell create the file with O_EXCL, which fails on
-    # any existing name, including a symlink put there to redirect the write.
-    ( set -C; cat -- "$f" > "${f}.pre-ageless" )
-    chmod --reference="$f" "${f}.pre-ageless" 2>/dev/null || true
+    # Copy to a temporary file (unique name, O_EXCL), give it its final mode
+    # there, then hard-link it to the backup name. link(2) fails on any
+    # existing name, including a symlink put there to redirect the write, so
+    # nothing is overwritten and no mode is ever set through the backup name.
+    tmp=$(mktemp "${f}.pre-ageless.tmp.XXXXXX")
+    cat -- "$f" > "$tmp"
+    chmod --reference="$f" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+    if ! ln -- "$tmp" "${f}.pre-ageless"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    rm -f -- "$tmp"
     if [[ -L "$f" ]]; then
+        # noclobber: O_EXCL creation, final mode (644 under umask 022) at
+        # creation, no chmod afterwards.
         ( set -C; readlink "$f" > "${f}.pre-ageless.link" )
     fi
 }
@@ -268,6 +339,8 @@ write_new() {
     chmod "$mode" "$tmp"
     mv -fT "$tmp" "$target"
 }
+
+AGELESS_IDENTITY_RE='^(ID=ageless|DISTRIB_ID=Ageless|Ageless Linux release )'
 
 # ── Helper: decide what --revert does with one identity file ──────────────
 # Prints "none" (no backup), "restore", or "keep". A file is restored only if
@@ -287,7 +360,7 @@ revert_decision() {
         echo restore
     elif [[ -f "${b}.sum" && ! -L "$f" && "$(sha256sum "$f" | cut -d' ' -f1)" == "$(cat "${b}.sum")" ]]; then
         echo restore
-    elif [[ ! -f "${b}.sum" && -f "$f" && ! -L "$f" ]] && grep -qE '^(ID=ageless|DISTRIB_ID=Ageless|Ageless Linux release )' "$f"; then
+    elif [[ ! -f "${b}.sum" && -f "$f" && ! -L "$f" ]] && grep -qE "$AGELESS_IDENTITY_RE" "$f"; then
         # Converted by a version that recorded no checksum: fall back to
         # recognising the content this script writes.
         echo restore
@@ -420,13 +493,50 @@ if [[ $REVERT -eq 1 ]]; then
     for f in "${IDENTITY_FILES[@]}"; do
         restore_file "$f"
     done
-    rm -f "$ETC/ageless/ab1043-compliance.txt" \
-          "$ETC/ageless/age-verification-api.sh" \
-          "$ETC/ageless/REFUSAL"
-    rmdir "$ETC/ageless" 2>/dev/null || true
+    if [[ $SANDBOX -eq 1 ]]; then
+        if [[ -d ageless ]]; then
+            if ! enter_ageless; then
+                CONVERSION_STARTED=0
+                echo -e "${RED}ERROR:${NC} ageless/ is not the directory it should be; left alone." >&2
+                exit 1
+            fi
+            rm -f ab1043-compliance.txt age-verification-api.sh REFUSAL
+            cd -P -- .. && [[ . -ef /dev/fd/$SB_FD ]] || exit 1
+            rmdir ageless 2>/dev/null || true
+        fi
+    else
+        rm -f "$ETC/ageless/ab1043-compliance.txt" \
+              "$ETC/ageless/age-verification-api.sh" \
+              "$ETC/ageless/REFUSAL"
+        rmdir "$ETC/ageless" 2>/dev/null || true
+    fi
     CONVERSION_STARTED=0
     echo -e "  [${GREEN}✓${NC}] Removed $ETC_SHOW/ageless/"
     echo ""
+    # Check what was restored: no identity file may still carry the ageless
+    # values (this happens when a second conversion saved an Ageless file as
+    # "the original"). Say so, and do not claim success.
+    STILL_AGELESS=()
+    for f in "${IDENTITY_FILES[@]}"; do
+        if [[ -f "$f" ]] && grep -qE "$AGELESS_IDENTITY_RE" "$f" 2>/dev/null; then
+            STILL_AGELESS+=("$f")
+        fi
+    done
+    if [[ ${#STILL_AGELESS[@]} -gt 0 ]]; then
+        echo -e "${RED}ERROR:${NC} Revert is NOT complete: still carrying Ageless values:" >&2
+        for f in "${STILL_AGELESS[@]}"; do
+            echo "    ${ETC_SHOW}/${f#"$ETC"/}" >&2
+            held=$(compgen -G "${f}.pre-ageless.stale-*" | sed "s|^${ETC}/|${ETC_SHOW}/|" | tr '\n' ' ') || held=""
+            if [[ -n "$held" ]]; then
+                echo "      the original is probably in the backup: $held" >&2
+            else
+                echo "      no .stale backup of it was found" >&2
+            fi
+        done
+        echo "  Nothing more was changed. Compare these files with their .stale backups and" >&2
+        echo "  copy the right content back by hand. The revert is not repaired automatically." >&2
+        exit 1
+    fi
     if [[ $REVERT_KEPT -gt 0 ]]; then
         echo -e "${YELLOW}Reverted, except $REVERT_KEPT file(s) that changed after the conversion.${NC}"
         echo "  Those files were kept as they are, and their backups were saved beside them"
@@ -640,14 +750,27 @@ done
 
 # ── Create the (non)compliance notice ────────────────────────────────────────
 
-if [[ -L "$ETC/ageless" ]]; then
-    echo -e "${RED}ERROR:${NC} $ETC_SHOW/ageless is a symbolic link; refusing to write through it." >&2
-    exit 1
+if [[ $SANDBOX -eq 1 ]]; then
+    # Create it empty with mode 0755 (owned by the caller), then enter it and
+    # check that it is the directory just inside the sandbox directory.
+    [[ -d ageless ]] || mkdir -m 0755 ageless
+    if ! enter_ageless; then
+        echo -e "${RED}ERROR:${NC} ageless/ is not a directory I can safely write into; refusing." >&2
+        recovery_hint
+        exit 1
+    fi
+    AGELESS_DIR="."
+else
+    if [[ -L "$ETC/ageless" ]]; then
+        echo -e "${RED}ERROR:${NC} $ETC_SHOW/ageless is a symbolic link; refusing to write through it." >&2
+        exit 1
+    fi
+    mkdir -p "$ETC/ageless"
+    AGELESS_DIR="$ETC/ageless"
 fi
-mkdir -p "$ETC/ageless"
 
 if [[ $FLAGRANT -eq 1 ]]; then
-write_new "$ETC/ageless/ab1043-compliance.txt" << 'EOF'
+write_new "$AGELESS_DIR/ab1043-compliance.txt" << 'EOF'
 ═══════════════════════════════════════════════════════════════════════
   AGELESS LINUX — AB 1043 COMPLIANCE STATEMENT (FLAGRANT MODE)
 ═══════════════════════════════════════════════════════════════════════
@@ -684,7 +807,7 @@ write_new "$ETC/ageless/ab1043-compliance.txt" << 'EOF'
 ═══════════════════════════════════════════════════════════════════════
 EOF
 else
-write_new "$ETC/ageless/ab1043-compliance.txt" << 'EOF'
+write_new "$AGELESS_DIR/ab1043-compliance.txt" << 'EOF'
 ═══════════════════════════════════════════════════════════════════════
   AGELESS LINUX — AB 1043 COMPLIANCE STATEMENT
 ═══════════════════════════════════════════════════════════════════════
@@ -731,7 +854,7 @@ echo -e "  [${GREEN}✓${NC}] Created /etc/ageless/ab1043-compliance.txt"
 if [[ $FLAGRANT -eq 1 ]]; then
     # In flagrant mode, we don't even provide a stub. Instead, we create
     # a machine-readable refusal that any application can query.
-    write_new "$ETC/ageless/REFUSAL" << 'REFEOF'
+    write_new "$AGELESS_DIR/REFUSAL" << 'REFEOF'
 This system runs Ageless Linux in flagrant mode.
 
 No age verification API exists on this system. No age data is collected,
@@ -752,7 +875,7 @@ REFEOF
     echo -e "  [${RED}✓${NC}] Installed REFUSAL notice (no API provided, by design)"
     echo -e "  [${RED}✗${NC}] Age verification API deliberately not installed"
 else
-write_new "$ETC/ageless/age-verification-api.sh" 755 << 'APIEOF'
+write_new "$AGELESS_DIR/age-verification-api.sh" 755 << 'APIEOF'
 #!/bin/bash
 # Ageless Linux Age Verification API
 # Required by Cal. Civ. Code § 1798.501(a)(2)

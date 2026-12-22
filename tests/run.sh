@@ -176,7 +176,55 @@ refused "directory holding a link to the real os-release" "$WORK/hl"
 rm -rf "$WORK/hl"; mkdir -p "$WORK/hl"; ln /usr/lib/os-release "$WORK/hl/os-release" 2>/dev/null \
     && [[ "$WORK/hl/os-release" -ef /usr/lib/os-release ]] \
     && refused "directory holding a hard link to the real os-release" "$WORK/hl"
-refused "directory outside /tmp, /var/tmp and home" "$HERE/.."
+# A directory the caller owns that is outside /tmp, /var/tmp and the account
+# database's home directory. It is made under /dev/shm so the result does not
+# depend on where this checkout is; skipped if there is no usable /dev/shm.
+OUTSIDE="$(mktemp -d -p /dev/shm 2>/dev/null || true)"
+if [[ -n "$OUTSIDE" && -d "$OUTSIDE" ]]; then
+    mkdir -p "$OUTSIDE/etc"
+    OUT_P="$(cd -P "$OUTSIDE" && pwd -P)"
+    HOME_DB="$(getent passwd "$(id -ru)" | cut -d: -f6)"
+    case "$OUT_P/" in
+        /tmp/*|/var/tmp/*) echo "skip - no directory outside /tmp, /var/tmp" ;;
+        *) if [[ -n "$HOME_DB" && "$OUT_P/" == "$HOME_DB"/* ]]; then
+               echo "skip - /dev/shm is inside the home directory"
+           else
+               refused "directory outside /tmp, /var/tmp and home" "$OUTSIDE/etc"
+               AGELESS_ETC="$OUTSIDE/etc" HOME="$OUTSIDE" bash "$SCRIPT" >"$WORK/out14" 2>&1 </dev/null; rc=$?
+               check "HOME set by the caller does not widen the allowed places" test "$rc" -eq 1
+               check "HOME set by the caller: refusal is the location rule" grep -q 'not inside /tmp' "$WORK/out14"
+           fi ;;
+    esac
+    rm -rf "$OUTSIDE"
+else
+    echo "skip - no /dev/shm"
+fi
+# Directory and ancestor checks. Every refusal happens before any write.
+mkdir -p "$WORK/perm"
+make_etc "$WORK/perm/g"; chmod 775 "$WORK/perm/g"
+refused "directory writable by group" "$WORK/perm/g"
+check "group-writable directory: nothing written" test -L "$WORK/perm/g/os-release"
+make_etc "$WORK/perm/o"; chmod 757 "$WORK/perm/o"
+refused "directory writable by others" "$WORK/perm/o"
+make_etc "$WORK/perm/t"; chmod 1777 "$WORK/perm/t"
+refused "directory 1777 (sticky but others can write)" "$WORK/perm/t"
+mkdir -p "$WORK/perm/open"; chmod 777 "$WORK/perm/open"; make_etc "$WORK/perm/open/etc"
+refused "directory below a parent others can write (no sticky bit)" "$WORK/perm/open/etc"
+mkdir -p "$WORK/perm/stk"; chmod 1777 "$WORK/perm/stk"; make_etc "$WORK/perm/stk/etc"
+yes2 | AGELESS_ETC="$WORK/perm/stk/etc" bash "$SCRIPT" >/dev/null 2>&1
+check "directory below a sticky parent is accepted" grep -q '^ID=ageless' "$WORK/perm/stk/etc/os-release"
+make_etc "$WORK/perm/ag"; mkdir -m 777 "$WORK/perm/ag/ageless"
+refused "existing ageless/ writable by others" "$WORK/perm/ag"
+check "writable ageless/: nothing written" test -L "$WORK/perm/ag/os-release"
+make_etc "$WORK/perm/al"; ln -s "$WORK/victim" "$WORK/perm/al/ageless"
+refused "ageless/ a symbolic link" "$WORK/perm/al"
+check "ageless/ link: nothing written" test -L "$WORK/perm/al/os-release"
+if [[ $EUID -eq 0 ]]; then
+    make_etc "$WORK/perm/own"; chmod 755 "$WORK/perm/own"; chown 65534 "$WORK/perm/own"
+    refused "directory owned by someone else" "$WORK/perm/own"
+    make_etc "$WORK/perm/owa"; mkdir -m 755 "$WORK/perm/owa/ageless"; chown 65534 "$WORK/perm/owa/ageless"
+    refused "existing ageless/ owned by someone else" "$WORK/perm/owa"
+fi
 # With the ostree marker present, a real-location target must still be refused.
 AGELESS_OSTREE_MARKER="$WORK/ostree-marker" AGELESS_ETC=/usr/lib bash "$SCRIPT" >"$WORK/out14" 2>&1 </dev/null; rc=$?
 check "AGELESS_ETC=/usr/lib with the ostree marker present is refused" test "$rc" -eq 1
@@ -210,6 +258,30 @@ ln -s "$WORK/victim/target" "$E/os-release.pre-ageless.link"
 ln -s "$WORK/victim/target2" "$E/lsb-release.pre-ageless"; printf 'x\n' > "$E/lsb-release"
 yes2 | run "$E" >/dev/null 2>&1
 check "planted symlink: nothing written through it" test -z "$(ls -A "$WORK/victim")"
+
+# 18. New files get their final mode without a chmod through an existing name.
+make_etc "$E"; chmod 600 "$E/fedora-release"
+yes2 | run "$E" >/dev/null 2>&1
+check "ageless/ created with mode 755" test "$(stat -c %a "$E/ageless")" = 755
+check "ageless/ owned by the caller" test "$(stat -c %u "$E/ageless")" = "$EUID"
+check "backup copies the original's mode (600)" test "$(stat -c %a "$E/fedora-release.pre-ageless")" = 600
+check "stub API is mode 755" test "$(stat -c %a "$E/ageless/age-verification-api.sh")" = 755
+check "no temporary files left after a clean run" test -z "$(compgen -G "$E/*.tmp.*"; compgen -G "$E/ageless/*.tmp.*"; compgen -G "$E/*.sum.*")"
+run "$E" --revert >/dev/null 2>&1
+
+# 19. Revert checks what it restored (Ubuntu: base-files reinstall, convert
+#     again, revert). It must not say "restored" while lsb-release is Ageless.
+make_etc "$E"
+printf 'DISTRIB_ID=Ubuntu\nDISTRIB_RELEASE=24.04\n' > "$E/lsb-release"
+yes2 | run "$E" >/dev/null 2>&1
+rm -f "$E/os-release"; ln -s ../usr-lib/os-release "$E/os-release"   # reinstall resets os-release only
+yes2 | run "$E" >/dev/null 2>&1
+run "$E" --revert >"$WORK/out19" 2>&1; rc=$?
+check "incomplete revert exits non-zero" test "$rc" -ne 0
+check "incomplete revert does not claim success" test -z "$(grep 'Original OS identity restored' "$WORK/out19")"
+check "incomplete revert names the file" grep -q "$E/lsb-release" "$WORK/out19"
+check "incomplete revert names the .stale backup" grep -q 'lsb-release.pre-ageless.stale-' "$WORK/out19"
+check "the .stale backup holds the original" grep -q 'DISTRIB_ID=Ubuntu' "$(compgen -G "$E/lsb-release.pre-ageless.stale-*" | head -1)"
 
 # 15. Real mode (no sandbox) still refuses without root.
 if [[ $EUID -ne 0 ]]; then
