@@ -154,13 +154,62 @@ run "$E" --revert >"$WORK/out13" 2>&1
 check "relinked os-release: revert restores the link" test "$(readlink "$E/os-release")" = "../usr-lib/os-release"
 check "relinked os-release: no stale files" test -z "$(compgen -G "$E/*stale*")"
 
-# 14. The test hook is refused for the real /etc and /.
-for target in /etc /etc/ / "$WORK/to-etc"; do
-    [[ "$target" == "$WORK/to-etc" ]] && ln -sfn /etc "$target"
-    AGELESS_ETC="$target" bash "$SCRIPT" --dry-run >"$WORK/out14" 2>&1; rc=$?
-    check "AGELESS_ETC=$(basename "${target:-/}") refused" test "$rc" -eq 1
-    check "AGELESS_ETC=$(basename "${target:-/}") refusal says why" grep -q 'test-only' "$WORK/out14"
+# 14. The test hook is refused for the real system, however it is reached.
+refused() {  # refused DESC TARGET: rc 1, says test-only, ran no prompt or write
+    AGELESS_ETC="$2" bash "$SCRIPT" >"$WORK/out14" 2>&1 </dev/null; local rc=$?
+    check "AGELESS_ETC $1 refused" test "$rc" -eq 1
+    check "AGELESS_ETC $1: refusal says why" grep -q 'test-only' "$WORK/out14"
+    check "AGELESS_ETC $1: no consent prompt reached" test -z "$(grep -i 'consent\|\[y/N\]' "$WORK/out14")"
+}
+refused "/etc" /etc
+refused "/etc/" /etc/
+refused "/" /
+refused "/usr/lib" /usr/lib
+refused "/usr" /usr
+refused "/var" /var
+refused "/proc/self/root/usr/lib" /proc/self/root/usr/lib
+ln -sfn /etc "$WORK/to-etc";       refused "symlink to /etc" "$WORK/to-etc"
+ln -sfn /usr/lib "$WORK/to-usrlib"; refused "symlink to /usr/lib" "$WORK/to-usrlib"
+refused "missing directory" "$WORK/does-not-exist"
+mkdir -p "$WORK/hl"; ln -sfn /usr/lib/os-release "$WORK/hl/os-release"
+refused "directory holding a link to the real os-release" "$WORK/hl"
+rm -rf "$WORK/hl"; mkdir -p "$WORK/hl"; ln /usr/lib/os-release "$WORK/hl/os-release" 2>/dev/null \
+    && [[ "$WORK/hl/os-release" -ef /usr/lib/os-release ]] \
+    && refused "directory holding a hard link to the real os-release" "$WORK/hl"
+refused "directory outside /tmp, /var/tmp and home" "$HERE/.."
+# With the ostree marker present, a real-location target must still be refused.
+AGELESS_OSTREE_MARKER="$WORK/ostree-marker" AGELESS_ETC=/usr/lib bash "$SCRIPT" >"$WORK/out14" 2>&1 </dev/null; rc=$?
+check "AGELESS_ETC=/usr/lib with the ostree marker present is refused" test "$rc" -eq 1
+check "real /usr/lib/os-release is untouched" test -z "$(compgen -G '/usr/lib/os-release.pre-ageless*')"
+
+# 16. A symlink swapped while the script runs cannot redirect a write into
+#     another directory. A swapper flips LINK between the scratch directory and
+#     a canary directory; the canary must stay empty in every run.
+RACE="$WORK/race"; mkdir -p "$RACE/canary" "$RACE/sb"
+swapper() {
+    while [[ -e "$RACE/go" ]]; do
+        ln -sfn "$RACE/canary" "$RACE/tmp-link" && mv -T "$RACE/tmp-link" "$RACE/link"
+        ln -sfn "$RACE/sb" "$RACE/tmp-link" && mv -T "$RACE/tmp-link" "$RACE/link"
+    done
+}
+touch "$RACE/go"; ln -sfn "$RACE/sb" "$RACE/link"
+swapper & SW=$!
+LEAKS=0; RUNS=${RACE_RUNS:-200}
+for ((i = 0; i < RUNS; i++)); do
+    make_etc "$RACE/sb"
+    yes2 | AGELESS_ETC="$RACE/link" bash "$SCRIPT" >/dev/null 2>&1
+    AGELESS_ETC="$RACE/link" bash "$SCRIPT" --revert >/dev/null 2>&1
+    [[ -z "$(ls -A "$RACE/canary")" ]] || { LEAKS=$((LEAKS + 1)); rm -rf "$RACE/canary"/*; }
 done
+rm -f "$RACE/go"; wait "$SW" 2>/dev/null
+check "swapped symlink: no write outside the scratch directory in $RUNS runs" test "$LEAKS" -eq 0
+
+# 17. A symlink planted where the script creates a file is not followed.
+make_etc "$E"; mkdir -p "$WORK/victim"
+ln -s "$WORK/victim/target" "$E/os-release.pre-ageless.link"
+ln -s "$WORK/victim/target2" "$E/lsb-release.pre-ageless"; printf 'x\n' > "$E/lsb-release"
+yes2 | run "$E" >/dev/null 2>&1
+check "planted symlink: nothing written through it" test -z "$(ls -A "$WORK/victim")"
 
 # 15. Real mode (no sandbox) still refuses without root.
 if [[ $EUID -ne 0 ]]; then

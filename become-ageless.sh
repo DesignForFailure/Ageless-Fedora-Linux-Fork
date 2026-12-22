@@ -36,24 +36,61 @@ umask 022
 # ── Target directory (test hook) ───────────────────────────────────────────
 # Normally the script works on /etc. Setting AGELESS_ETC to a scratch
 # directory makes it work there instead, so tests/run.sh can exercise it
-# without root and without touching the real system. That sandbox mode is
-# the only case where the root and interactive-terminal checks are skipped,
-# and it is refused when it resolves to the real /etc or /.
+# without root and without touching the real system. Only in that sandbox
+# mode are the root, interactive-terminal and ostree checks skipped, so the
+# override is accepted only when ALL of these hold (see the README):
+#   1. it is a directory owned by the user running the script;
+#   2. its resolved path is strictly inside /tmp, /var/tmp or $HOME (each
+#      resolved too), and none of those is itself a system location;
+#   3. it is not, and is not inside, /, /etc, /usr, /lib*, /bin, /sbin, /var,
+#      /boot, /opt, /run, /proc, /sys or /dev (resolved targets included);
+#   4. it holds no identity file that is the same file (device and inode) as
+#      one of the real system's.
+# The script enters the directory once with "cd -P", checks the directory it
+# is now in (not a path), and from then on uses only names relative to it,
+# so swapping a symlink afterwards cannot redirect any write.
 ETC="/etc"
+ETC_SHOW="/etc"
 SANDBOX=0
 OSTREE_MARKER="/run/ostree-booted"
 if [[ -n "${AGELESS_ETC:-}" ]]; then
-    # The hook skips the root, terminal and ostree checks, so it must never
-    # be able to point at the real system. -ef compares device and inode, so
-    # it also catches symlinks, "/etc/../etc" and bind mounts of /etc or /.
-    if [[ "$AGELESS_ETC" -ef /etc || "$AGELESS_ETC" -ef / ]]; then
-        echo "ERROR: AGELESS_ETC is a test-only variable and may not point at /etc or /." >&2
+    sandbox_refuse() {
+        echo "ERROR: AGELESS_ETC is a test-only variable: $1" >&2
         echo "       Nothing was changed. Unset it to convert the real system." >&2
         exit 1
-    fi
-    ETC="${AGELESS_ETC%/}"
+    }
+    cd -P -- "$AGELESS_ETC" 2>/dev/null || sandbox_refuse "not a directory I can enter."
+    HERE_P=$(pwd -P)
+    [[ "$(stat -c %u .)" == "$EUID" ]] || sandbox_refuse "the directory is not owned by you."
+    ok=0
+    for root in /tmp /var/tmp "${HOME:-}"; do
+        [[ -n "$root" ]] || continue
+        rp=$(cd -P -- "$root" 2>/dev/null && pwd -P) || continue
+        [[ "$rp" != / && "$HERE_P" == "$rp"/* ]] && ok=1
+    done
+    [[ $ok -eq 1 ]] || sandbox_refuse "the directory is not inside /tmp, /var/tmp or your home."
+    for sysdir in / /etc /usr /usr/lib /usr/lib64 /usr/local /lib /lib64 /bin /sbin \
+                  /var /boot /opt /run /proc /sys /dev; do
+        [[ -e "$sysdir" ]] || continue
+        rp=$(cd -P -- "$sysdir" 2>/dev/null && pwd -P) || continue
+        if [[ . -ef "$sysdir" || "$HERE_P" == "$rp" ]]; then
+            sandbox_refuse "the directory is a system location."
+        fi
+        if [[ "$sysdir" != / && "$sysdir" != /var && "$HERE_P" == "$rp"/* ]]; then
+            sandbox_refuse "the directory is inside a system location."
+        fi
+    done
+    for name in os-release lsb-release system-release redhat-release fedora-release ageless; do
+        for real in /etc/"$name" /usr/lib/"$name"; do
+            if [[ ( -e "$name" || -L "$name" ) && "$name" -ef "$real" ]]; then
+                sandbox_refuse "it contains a real system file ($name)."
+            fi
+        done
+    done
+    ETC="."
+    ETC_SHOW="$HERE_P"
     SANDBOX=1
-    OSTREE_MARKER="${AGELESS_OSTREE_MARKER:-$ETC/.no-ostree-marker}"
+    OSTREE_MARKER="${AGELESS_OSTREE_MARKER:-./.no-ostree-marker}"
 fi
 
 # Identity files that are backed up, rewritten and restored.
@@ -137,7 +174,7 @@ recovery_hint() {
     echo "  Your system may be in an inconsistent state." >&2
     echo "  To restore your original OS identity, run:" >&2
     echo "    sudo $0 --revert" >&2
-    echo "  (or copy each .pre-ageless backup in $ETC/ back over its file)." >&2
+    echo "  (or copy each .pre-ageless backup in $ETC_SHOW/ back over its file)." >&2
 }
 
 cleanup_on_interrupt() {
@@ -192,10 +229,13 @@ atomic_write() {
     tmpfile=$(mktemp "${target}.tmp.XXXXXX")
     echo "$content" > "$tmpfile"
     chmod --reference="$target" "$tmpfile" 2>/dev/null || chmod 644 "$tmpfile"
-    mv -f "$tmpfile" "$target"
+    mv -fT "$tmpfile" "$target"
     # Remember what this script wrote, so --revert can tell whether the file
     # was changed afterwards (for example by a package or release upgrade).
-    sha256sum "$target" | cut -d' ' -f1 > "${target}.pre-ageless.sum"
+    local sumtmp
+    sumtmp=$(mktemp "${target}.pre-ageless.sum.XXXXXX")
+    sha256sum "$target" | cut -d' ' -f1 > "$sumtmp"
+    mv -fT "$sumtmp" "${target}.pre-ageless.sum"
 }
 
 # ── Helper: back up one identity file ─────────────────────────────────────
@@ -205,13 +245,28 @@ atomic_write() {
 
 backup_file() {
     local f="$1"
-    if [[ -e "${f}.pre-ageless" ]]; then
+    if [[ -e "${f}.pre-ageless" || -L "${f}.pre-ageless" ]]; then
         return 0
     fi
-    cp "$f" "${f}.pre-ageless"
+    # noclobber makes the shell create the file with O_EXCL, which fails on
+    # any existing name, including a symlink put there to redirect the write.
+    ( set -C; cat -- "$f" > "${f}.pre-ageless" )
+    chmod --reference="$f" "${f}.pre-ageless" 2>/dev/null || true
     if [[ -L "$f" ]]; then
-        readlink "$f" > "${f}.pre-ageless.link"
+        ( set -C; readlink "$f" > "${f}.pre-ageless.link" )
     fi
+}
+
+# ── Helper: create one file from stdin, never through a symlink ───────────
+# Writes to a fresh mktemp file (O_EXCL) in the same directory, then renames
+# it over the name; rename replaces a symlink itself instead of following it.
+
+write_new() {
+    local target="$1" mode="${2:-644}" tmp
+    tmp=$(mktemp "${target}.tmp.XXXXXX")
+    cat > "$tmp"
+    chmod "$mode" "$tmp"
+    mv -fT "$tmp" "$target"
 }
 
 # ── Helper: decide what --revert does with one identity file ──────────────
@@ -346,7 +401,7 @@ fi
 
 if [[ $REVERT -eq 1 ]]; then
     if [[ ! -e "$ETC/os-release.pre-ageless" ]]; then
-        echo -e "${RED}ERROR:${NC} $ETC/os-release.pre-ageless not found."
+        echo -e "${RED}ERROR:${NC} $ETC_SHOW/os-release.pre-ageless not found."
         echo "  Nothing to revert, or the backup was removed. No files were changed."
         exit 1
     fi
@@ -358,7 +413,7 @@ if [[ $REVERT -eq 1 ]]; then
                 keep)    echo "  keep $f (changed after the conversion); save its backup as ${f}.pre-ageless.stale-<timestamp>" ;;
             esac
         done
-        echo "and remove $ETC/ageless/ (ab1043-compliance.txt, age-verification-api.sh, REFUSAL)."
+        echo "and remove $ETC_SHOW/ageless/ (ab1043-compliance.txt, age-verification-api.sh, REFUSAL)."
         exit 0
     fi
     CONVERSION_STARTED=1
@@ -370,7 +425,7 @@ if [[ $REVERT -eq 1 ]]; then
           "$ETC/ageless/REFUSAL"
     rmdir "$ETC/ageless" 2>/dev/null || true
     CONVERSION_STARTED=0
-    echo -e "  [${GREEN}✓${NC}] Removed $ETC/ageless/"
+    echo -e "  [${GREEN}✓${NC}] Removed $ETC_SHOW/ageless/"
     echo ""
     if [[ $REVERT_KEPT -gt 0 ]]; then
         echo -e "${YELLOW}Reverted, except $REVERT_KEPT file(s) that changed after the conversion.${NC}"
@@ -436,11 +491,11 @@ if [[ $DRY_RUN -eq 1 ]]; then
     for f in "${IDENTITY_FILES[@]}"; do
         [[ -f "$f" ]] && echo "  back up $f to ${f}.pre-ageless and rewrite it"
     done
-    echo "  create $ETC/ageless/ab1043-compliance.txt"
+    echo "  create $ETC_SHOW/ageless/ab1043-compliance.txt"
     if [[ $FLAGRANT -eq 1 ]]; then
-        echo "  create $ETC/ageless/REFUSAL"
+        echo "  create $ETC_SHOW/ageless/REFUSAL"
     else
-        echo "  create $ETC/ageless/age-verification-api.sh"
+        echo "  create $ETC_SHOW/ageless/age-verification-api.sh"
     fi
     exit 0
 fi
@@ -498,7 +553,7 @@ if [[ "$(get_os_release_value "ID" "$ETC/os-release")" != "ageless" ]]; then
     for f in "${IDENTITY_FILES[@]}"; do
         for old in "${f}.pre-ageless" "${f}.pre-ageless.link" "${f}.pre-ageless.sum"; do
             if [[ -e "$old" || -L "$old" ]]; then
-                mv -f "$old" "${old}.stale-${STALE_STAMP}"
+                mv -fT "$old" "${old}.stale-${STALE_STAMP}"
                 echo -e "  [${YELLOW}~${NC}] Set aside outdated backup as ${old}.stale-${STALE_STAMP}"
             fi
         done
@@ -507,7 +562,7 @@ fi
 
 if [[ ! -e "$BACKUP_PATH" ]]; then
     backup_file "$ETC/os-release"
-    echo -e "  [${GREEN}✓${NC}] Backed up original $ETC/os-release to $BACKUP_PATH"
+    echo -e "  [${GREEN}✓${NC}] Backed up original $ETC_SHOW/os-release to $BACKUP_PATH"
 else
     echo -e "  [${YELLOW}~${NC}] Backup already exists at $BACKUP_PATH (previous conversion?)"
 fi
@@ -557,7 +612,7 @@ AGELESS_AGE_VERIFICATION_STATUS=\"${VERIFICATION_STATUS}\""
 
 atomic_write "$ETC/os-release" "$OS_RELEASE_CONTENT"
 
-echo -e "  [${GREEN}✓${NC}] Wrote new $ETC/os-release"
+echo -e "  [${GREEN}✓${NC}] Wrote new $ETC_SHOW/os-release"
 
 # ── Write lsb-release if it exists ───────────────────────────────────────────
 
@@ -568,7 +623,7 @@ DISTRIB_RELEASE=${AGELESS_VERSION}
 DISTRIB_CODENAME=${AGELESS_CODENAME,,}
 DISTRIB_DESCRIPTION=\"Ageless Linux ${AGELESS_VERSION} (${AGELESS_CODENAME})\""
     atomic_write "$ETC/lsb-release" "$LSB_CONTENT"
-    echo -e "  [${GREEN}✓${NC}] Updated $ETC/lsb-release"
+    echo -e "  [${GREEN}✓${NC}] Updated $ETC_SHOW/lsb-release"
 fi
 
 # ── Handle Fedora/RHEL-specific release files ────────────────────────────────
@@ -585,10 +640,14 @@ done
 
 # ── Create the (non)compliance notice ────────────────────────────────────────
 
+if [[ -L "$ETC/ageless" ]]; then
+    echo -e "${RED}ERROR:${NC} $ETC_SHOW/ageless is a symbolic link; refusing to write through it." >&2
+    exit 1
+fi
 mkdir -p "$ETC/ageless"
 
 if [[ $FLAGRANT -eq 1 ]]; then
-cat > "$ETC/ageless/ab1043-compliance.txt" << 'EOF'
+write_new "$ETC/ageless/ab1043-compliance.txt" << 'EOF'
 ═══════════════════════════════════════════════════════════════════════
   AGELESS LINUX — AB 1043 COMPLIANCE STATEMENT (FLAGRANT MODE)
 ═══════════════════════════════════════════════════════════════════════
@@ -625,7 +684,7 @@ cat > "$ETC/ageless/ab1043-compliance.txt" << 'EOF'
 ═══════════════════════════════════════════════════════════════════════
 EOF
 else
-cat > "$ETC/ageless/ab1043-compliance.txt" << 'EOF'
+write_new "$ETC/ageless/ab1043-compliance.txt" << 'EOF'
 ═══════════════════════════════════════════════════════════════════════
   AGELESS LINUX — AB 1043 COMPLIANCE STATEMENT
 ═══════════════════════════════════════════════════════════════════════
@@ -672,7 +731,7 @@ echo -e "  [${GREEN}✓${NC}] Created /etc/ageless/ab1043-compliance.txt"
 if [[ $FLAGRANT -eq 1 ]]; then
     # In flagrant mode, we don't even provide a stub. Instead, we create
     # a machine-readable refusal that any application can query.
-    cat > "$ETC/ageless/REFUSAL" << 'REFEOF'
+    write_new "$ETC/ageless/REFUSAL" << 'REFEOF'
 This system runs Ageless Linux in flagrant mode.
 
 No age verification API exists on this system. No age data is collected,
@@ -693,7 +752,7 @@ REFEOF
     echo -e "  [${RED}✓${NC}] Installed REFUSAL notice (no API provided, by design)"
     echo -e "  [${RED}✗${NC}] Age verification API deliberately not installed"
 else
-cat > "$ETC/ageless/age-verification-api.sh" << 'APIEOF'
+write_new "$ETC/ageless/age-verification-api.sh" 755 << 'APIEOF'
 #!/bin/bash
 # Ageless Linux Age Verification API
 # Required by Cal. Civ. Code § 1798.501(a)(2)
@@ -726,7 +785,6 @@ echo "Have a nice day."
 exit 1
 APIEOF
 
-chmod +x "$ETC/ageless/age-verification-api.sh"
 echo -e "  [${GREEN}✓${NC}] Installed age verification API (nonfunctional, as intended)"
 fi
 
